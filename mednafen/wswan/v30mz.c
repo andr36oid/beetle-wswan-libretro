@@ -343,12 +343,20 @@ static uint8 (*cpu_readport)(uint32) = NULL;
 static void (*cpu_writeport)(uint32, uint8) = NULL;
 static uint8 (*cpu_readmem20)(uint32) = NULL;
 
-#define PhysRead8(addr) cpu_readmem20(addr)
+extern const uint8 *WSwan_ReadPages[16];
+static const uint8 *const slow_pages[16] = { NULL };
+static const uint8 *const *cpu_pages = slow_pages;
+
+static INLINE uint8 PhysRead8(uint32 addr)
+{
+   const uint8 *page = cpu_pages[(addr >> 16) & 15];
+   return page ? page[addr & 0xffff] : cpu_readmem20(addr);
+}
 
 static INLINE uint16 PhysRead16(uint32 addr)
 {
- uint16 ret = cpu_readmem20(addr);
- ret |= cpu_readmem20(addr + 1) << 8;
+ uint16 ret = PhysRead8(addr);
+ ret |= PhysRead8(addr + 1) << 8;
  return ret;
 }
 
@@ -552,6 +560,8 @@ static INLINE void i_real_popf(void)
 
 void v30mz_init(uint8 (*readmem20)(uint32), void (*writemem20)(uint32,uint8), uint8 (*readport)(uint32), void (*writeport)(uint32, uint8))
 {
+   /* Preserve the WonderWitch callback and any custom read hooks. */
+   cpu_pages = readmem20 == WSwan_readmem20 ? WSwan_ReadPages : slow_pages;
    cpu_readmem20 = readmem20;
    cpu_writemem20 = writemem20;
 

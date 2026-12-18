@@ -169,6 +169,30 @@ void WSwan_writemem20_WW(uint32 A, uint8 V)
    WriteMemCore(A, V, true);
 }
 
+/* CPU-only read map. ReadMemCore exposes the full 64 KiB of wsRAM
+ * in both display modes. Bank 1 stays on the SRAM/flash path.
+ * Mirror using the loader's padded size and the original bank mask. */
+const uint8 *WSwan_ReadPages[16];
+
+static void refresh_read_pages(void)
+{
+   unsigned bank;
+   uint32 mask = (rom_size >> 16) - 1;
+   if (IsWW || !wsCartROM || rom_size < 65536)
+   {
+      memset(WSwan_ReadPages, 0, sizeof(WSwan_ReadPages));
+      return;
+   }
+
+   WSwan_ReadPages[0] = wsRAM;
+   for (bank = 2; bank < 16; ++bank)
+   {
+      unsigned page = bank <= 3 ? BankSelector[bank] :
+         ((BankSelector[0] & 15) << 4) | bank;
+      WSwan_ReadPages[bank] = wsCartROM + ((page & mask) << 16);
+   }
+}
+
 static INLINE uint8 ReadMemCore(uint32 A, bool ww)
 {
    uint8 bank_num;
@@ -369,7 +393,11 @@ static INLINE void WritePortCore(uint32 IOPort, uint8 V, bool ww)
    if((IOPort >= 0x80 && IOPort <= 0x9F) || (IOPort == 0x6A) || (IOPort == 0x6B))
       WSwan_SoundWrite(IOPort, V);
    else if((IOPort >= 0x00 && IOPort <= 0x3F) || (IOPort >= 0xA0 && IOPort <= 0xAF) || (IOPort == 0x60))
+   {
       WSwan_GfxWrite(IOPort, V);
+      if (IOPort == 0x60)
+         refresh_read_pages();
+   }
    else if((IOPort >= 0xBA && IOPort <= 0xBE) || (IOPort >= 0xC4 && IOPort <= 0xC8))
       WSwan_EEPROMWrite(IOPort, V);
    else if(IOPort >= 0xCA && IOPort <= 0xCB)
@@ -421,10 +449,10 @@ static INLINE void WritePortCore(uint32 IOPort, uint8 V, bool ww)
                     ButtonReadLatch |= (WSButtonStatus >> 4) & 0xF;
                  break;
 
-      case 0xC0: BankSelector[0] = V & 0xF; break;
+      case 0xC0: BankSelector[0] = V & 0xF; refresh_read_pages(); break;
       case 0xC1: BankSelector[1] = V; break;
-      case 0xC2: BankSelector[2] = V; break;
-      case 0xC3: BankSelector[3] = V; break;
+      case 0xC2: BankSelector[2] = V; refresh_read_pages(); break;
+      case 0xC3: BankSelector[3] = V; refresh_read_pages(); break;
    }
 
    if(ww && IOPort == 0xCE)
@@ -443,6 +471,7 @@ void WSwan_writeport_WW(uint32 IOPort, uint8 V)
 
 void WSwan_MemoryKill(void)
 {
+   memset(WSwan_ReadPages, 0, sizeof(WSwan_ReadPages));
    if(WW_SaveBlock)
    {
       /* wsCartROM points into this block; NULL it here so the
@@ -497,6 +526,7 @@ void WSwan_MemoryInit(bool lang, bool IsWSC, uint32 ssize, bool IsWW_arg)
       memset(wsSRAM, 0, sram_size);
    }
 
+   refresh_read_pages();
    MDFNMP_AddRAM(wsRAMSize, 0x00000, wsRAM);
 
    if(sram_size)
@@ -517,6 +547,7 @@ void WSwan_MemoryReset(void)
    wsRAM[0x75B3] = 0x31;
 
    memset(BankSelector, 0, sizeof(BankSelector));
+   refresh_read_pages();
 
    WW_FlashLock = 0;
    WW_FWSM = 0;
@@ -591,6 +622,7 @@ int WSwan_MemoryStateAction(StateMem *sm, int load, int data_only)
       SoundDMALength       &= 0x000FFFFF;
       SoundDMALengthSaved  &= 0x000FFFFF;
 
+      refresh_read_pages();
       for(A = 0xfe00; A <= 0xFFFF; A++)
          WSwan_GfxWSCPaletteRAMWrite(A, wsRAM[A]);
    }

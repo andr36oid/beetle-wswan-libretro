@@ -53,4 +53,18 @@ FLAGS += $(ENDIANNESS_DEFINES) -DSIZEOF_DOUBLE=8 $(WARNINGS) -DMEDNAFEN_VERSION_
 LOCAL_CFLAGS =  $(FLAGS) 
 LOCAL_CXXFLAGS += $(FLAGS) -fexceptions
 
+
+ifeq ($(A35),1)
+  ifeq ($(TARGET_ARCH_ABI),arm64-v8a)
+    # Make the stripped ELF independent of the checkout path.
+    LOCAL_CFLAGS += -ffile-prefix-map=$(abspath $(LOCAL_PATH)/..)=/mednafen_wswan
+    LOCAL_LDFLAGS += -Wl,--strip-all
+    LOCAL_CFLAGS += -mcpu=cortex-a35 -mno-outline-atomics
+    # NDK r27c IR profile from later gameplay in the replay set.
+    LOCAL_CFLAGS += -fprofile-use=$(LOCAL_PATH)/a35.profdata -mllvm -static-func-full-module-prefix=false
+    LOCAL_CFLAGS += -flto=thin
+    LOCAL_LDFLAGS += -flto=thin -Wl,--thinlto-jobs=12
+  endif
+endif
+
 include $(BUILD_SHARED_LIBRARY)

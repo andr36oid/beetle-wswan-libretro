@@ -19,6 +19,9 @@
  */
 
 #include <string.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "wswan.h"
 #include "gfx.h"
@@ -36,6 +39,19 @@ static uint32 wsCols[16][16];
 
 static uint32 ColorMapG[16];
 static uint32 ColorMap[4096];
+
+/* Final color pixels depend only on the WSC palette and ColorMap.
+ * Mono uses the original shade registers and ColorMapG directly. */
+static uint32 wsPixels[16][16];
+
+static void refresh_color_pixels(void)
+{
+   unsigned p, i;
+   for (p = 0; p < 16; ++p)
+      for (i = 0; i < 16; ++i)
+         wsPixels[p][i] = ColorMap[wsCols[p][i]];
+}
+
 static uint32 LayerEnabled;
 
 static uint8 wsLine;                 /*current scanline*/
@@ -71,8 +87,12 @@ void WSwan_GfxInit(void)
 
 void WSwan_GfxWSCPaletteRAMWrite(uint32 ws_offset, uint8 data)
 {
-   ws_offset=(ws_offset&0xfffe)-0xfe00;
-   wsCols[(ws_offset>>1)>>4][(ws_offset>>1)&15] = wsRAM[ws_offset+0xfe00] | ((wsRAM[ws_offset+0xfe01]&0x0f) << 8);
+   unsigned p, i;
+   ws_offset = (ws_offset & 0xfffe) - 0xfe00;
+   p = ws_offset >> 5;
+   i = (ws_offset >> 1) & 15;
+   wsCols[p][i] = wsRAM[ws_offset+0xfe00] | ((wsRAM[ws_offset+0xfe01]&0x0f) << 8);
+   wsPixels[p][i] = ColorMap[wsCols[p][i]];
 }
 
 void WSwan_GfxWrite(uint32 A, uint8 V)
@@ -327,8 +347,31 @@ void WSwan_SetPixelFormat(int depth, uint32 mono_start, uint32 mono_end)
             }
          }
 
+   refresh_color_pixels();
    WSwan_SetMonoPalette(depth, mono_start, mono_end);
 }
+
+#if defined(__aarch64__)
+/* Color only. Four-bit color always treats index zero as transparent.
+ * Two-bit color does so only for palettes with bit 2 set. */
+static inline void draw_color_row(uint8 *pixels, uint8 *palettes,
+      unsigned palette, const bool *window)
+{
+   uint8x8_t row = vld1_u8(wsTileRow);
+   uint8x8_t mask = vdup_n_u8(255);
+   if ((wsVMode & 2) || (palette & 4))
+      mask = vcgt_u8(row, vdup_n_u8(0));
+   if (window)
+   {
+      uint8x8_t visible = vld1_u8((const uint8_t *)window);
+      mask = vand_u8(mask, vcgt_u8(visible, vdup_n_u8(0)));
+      row = vorr_u8(row, vdup_n_u8(0x10));
+   }
+
+   vst1_u8(pixels, vbsl_u8(mask, row, vld1_u8(pixels)));
+   vst1_u8(palettes, vbsl_u8(mask, vdup_n_u8(palette), vld1_u8(palettes)));
+}
+#endif
 
 void wsScanline(uint16 *target, int depth)
 {
@@ -365,6 +408,9 @@ void wsScanline(uint16 *target, int depth)
 
          if(wsVMode)
          {
+#if defined(__aarch64__)
+            draw_color_row(b_bg + adrbuf, b_bg_pal + adrbuf, palette, NULL);
+#else
             if(wsVMode & 0x2)
             {
                int x;
@@ -385,6 +431,7 @@ void wsScanline(uint16 *target, int depth)
                      b_bg_pal[adrbuf + x] = palette;
                   }
             }
+#endif
          }
          else
          {
@@ -443,6 +490,9 @@ void wsScanline(uint16 *target, int depth)
 
          if(wsVMode)
          {
+#if defined(__aarch64__)
+            draw_color_row(b_bg + adrbuf, b_bg_pal + adrbuf, palette, in_window + adrbuf);
+#else
             if(wsVMode & 0x2)
             {
                int x;
@@ -467,6 +517,7 @@ void wsScanline(uint16 *target, int depth)
                   }
                }
             }
+#endif
          }
          else
          {
@@ -611,12 +662,12 @@ void wsScanline(uint16 *target, int depth)
          case 15:
          case 16: {
             for(l=0;l<224;l++)
-               target[l] = ColorMap[wsCols[b_bg_pal[l+7]][b_bg[(l+7)]&0xf]];
+               target[l] = wsPixels[b_bg_pal[l+7]][b_bg[(l+7)]&0xf];
          } break;
 
          case 24: {
             for(l=0;l<224;l++)
-               ((uint32_t*)target)[l] = ColorMap[wsCols[b_bg_pal[l+7]][b_bg[(l+7)]&0xf]];
+               ((uint32_t*)target)[l] = wsPixels[b_bg_pal[l+7]][b_bg[(l+7)]&0xf];
          } break;
       }
    }
@@ -684,6 +735,7 @@ void WSwan_GfxReset(void)
    for(u0=0;u0<16;u0++)
       for(u1=0;u1<16;u1++)
          wsCols[u0][u1]=0;
+   refresh_color_pixels();
 
 }
 
