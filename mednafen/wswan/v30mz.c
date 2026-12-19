@@ -218,6 +218,7 @@ typedef enum
 	{										\
 		I.pc = (uint16)(I.pc+tmp);			\
 		CLK(3);	\
+		LOOP_BACKWARD(tmp);	\
 		return;								\
 	}
 
@@ -338,10 +339,33 @@ typedef struct
    uint8 TF, IF, DF;
 } v30mz_regs_t;
 
-static void (*cpu_writemem20)(uint32,uint8) = NULL;
-static uint8 (*cpu_readport)(uint32) = NULL;
-static void (*cpu_writeport)(uint32, uint8) = NULL;
+static void (*cpu_writemem20_ptr)(uint32,uint8) = NULL;
+static uint8 (*cpu_readport_ptr)(uint32) = NULL;
+static void (*cpu_writeport_ptr)(uint32, uint8) = NULL;
 static uint8 (*cpu_readmem20)(uint32) = NULL;
+
+/* Every memory write and every port access by the CPU bumps this counter.
+ * The repeating-loop skip below only trusts a loop pass during which it did
+ * not change (memory reads have no side effects on this system). */
+static uint32 loop_effects;
+
+static INLINE void cpu_writemem20(uint32 A, uint8 V)
+{
+   loop_effects++;
+   cpu_writemem20_ptr(A, V);
+}
+
+static INLINE uint8 cpu_readport(uint32 A)
+{
+   loop_effects++;
+   return cpu_readport_ptr(A);
+}
+
+static INLINE void cpu_writeport(uint32 A, uint8 V)
+{
+   loop_effects++;
+   cpu_writeport_ptr(A, V);
+}
 
 extern const uint8 *WSwan_ReadPages[16];
 static const uint8 *const slow_pages[16] = { NULL };
@@ -376,6 +400,80 @@ static int8 seg_prefix;		/* prefix segment indicator */
 static uint32 EA;
 static uint16 EO;
 static uint16 E16;
+
+/* Repeating-loop skip (exact).
+ *
+ * Many games wait for an interrupt by polling memory in a short loop, for
+ * example "test byte [x], 80h / jz back". Inside one v30mz_execute() call
+ * nothing but the CPU itself can change memory, the I/O ports or the
+ * interrupt lines. So if one pass of a loop (from a taken backward jump to the
+ * same jump taken again) wrote no memory, touched no port and ended with the
+ * CPU state it started with, every following pass in this call is the same
+ * pass again, costing the same cycles. The pass is then repeated arithmetically:
+ * the cycle counters advance by whole passes, leaving at least one cycle so the
+ * interpreter itself runs the final pass and stops at the same instruction
+ * as before. An interrupt taken during a pass pushes to the stack, which
+ * counts as a write. The candidate is dropped at the start of every
+ * v30mz_execute() call because the cycle budget changes there. */
+#define LOOP_SKIP_MAX_BACK 32
+static uint32 loop_key = ~0U;      /* (PS << 16) | offset after the jump instruction, ~0 = none */
+static bool loop_have_snap;
+static uint32 loop_snap_effects;
+static int32 loop_snap_icount;
+static v30mz_regs_t loop_snap_I;
+static uint32 loop_snap_prefix_base, loop_snap_EA;
+static uint16 loop_snap_EO, loop_snap_E16;
+static int8 loop_snap_seg_prefix;
+
+static INLINE bool loop_state_same(void)
+{
+   return memcmp(&I, &loop_snap_I, sizeof(I)) == 0 && prefix_base == loop_snap_prefix_base &&
+          EA == loop_snap_EA && EO == loop_snap_EO && E16 == loop_snap_E16 && seg_prefix == loop_snap_seg_prefix;
+}
+
+static INLINE void loop_take_snap(void)
+{
+   memcpy(&loop_snap_I, &I, sizeof(I));
+   loop_snap_prefix_base = prefix_base;
+   loop_snap_EA = EA;
+   loop_snap_EO = EO;
+   loop_snap_E16 = E16;
+   loop_snap_seg_prefix = seg_prefix;
+   loop_have_snap = true;
+}
+
+/* Called after a backward jump was taken and its cycles were charged.
+ * key identifies the jump instruction (its end offset and code segment). */
+static void loop_backward_jump(uint32 key)
+{
+   if(key == loop_key && loop_effects == loop_snap_effects)
+   {
+      if(loop_have_snap && loop_state_same())
+      {
+         const int32 pass = loop_snap_icount - v30mz_ICount;
+
+         if(pass > 0 && v30mz_ICount > pass)
+         {
+            const int32 skip = ((v30mz_ICount - 1) / pass) * pass;
+
+            v30mz_ICount -= skip;
+            v30mz_timestamp += skip;
+         }
+      }
+      else
+         loop_take_snap();
+   }
+   else
+   {
+      loop_key = key;
+      loop_have_snap = false;
+   }
+
+   loop_snap_effects = loop_effects;
+   loop_snap_icount = v30mz_ICount;
+}
+
+#define LOOP_BACKWARD(disp) { if((disp) < 0 && (disp) >= -LOOP_SKIP_MAX_BACK) loop_backward_jump(((uint32)I.sregs[PS] << 16) | (uint16)(I.pc - (disp))); }
 
 static unsigned EA_000(void) { EO=I.regs.w[BW]+I.regs.w[IX]; EA=DefaultBase(DS0)+EO; return EA; }
 static unsigned EA_001(void) { EO=I.regs.w[BW]+I.regs.w[IY]; EA=DefaultBase(DS0)+EO; return EA; }
@@ -563,10 +661,10 @@ void v30mz_init(uint8 (*readmem20)(uint32), void (*writemem20)(uint32,uint8), ui
    /* Preserve the WonderWitch callback and any custom read hooks. */
    cpu_pages = readmem20 == WSwan_readmem20 ? WSwan_ReadPages : slow_pages;
    cpu_readmem20 = readmem20;
-   cpu_writemem20 = writemem20;
+   cpu_writemem20_ptr = writemem20;
 
-   cpu_readport = readport;
-   cpu_writeport = writeport;
+   cpu_readport_ptr = readport;
+   cpu_writeport_ptr = writeport;
 }
 
 void v30mz_reset(void)
@@ -1271,9 +1369,9 @@ static void DoOP(uint8 opcode)
          OP( 0xe7, i_outax  ) { uint8 port = FETCH; write_port(port, I.regs.b[AL]); write_port(port+1, I.regs.b[AH]); CLK(6);	} OP_EPILOGUE;
 
          OP( 0xe8, i_call_d16 ) { uint32 tmp; FETCHuint16(tmp); PUSH(I.pc); I.pc = (uint16)(I.pc+(int16)tmp); CLK(5); } OP_EPILOGUE;
-         OP( 0xe9, i_jmp_d16  ) { uint32 tmp; FETCHuint16(tmp); I.pc = (uint16)(I.pc+(int16)tmp); CLK(4); } OP_EPILOGUE;
+         OP( 0xe9, i_jmp_d16  ) { uint32 tmp; FETCHuint16(tmp); I.pc = (uint16)(I.pc+(int16)tmp); CLK(4); LOOP_BACKWARD((int16)tmp); } OP_EPILOGUE;
          OP( 0xea, i_jmp_far  ) { uint32 tmp,tmp1; FETCHuint16(tmp); FETCHuint16(tmp1); I.sregs[PS] = (uint16)tmp1; I.pc = (uint16)tmp; CLK(7);  } OP_EPILOGUE;
-         OP( 0xeb, i_jmp_d8   ) { int tmp = (int)((int8)FETCH); CLK(4);I.pc = (uint16)(I.pc+tmp); } OP_EPILOGUE;
+         OP( 0xeb, i_jmp_d8   ) { int tmp = (int)((int8)FETCH); CLK(4);I.pc = (uint16)(I.pc+tmp); LOOP_BACKWARD(tmp); } OP_EPILOGUE;
 
          OP( 0xec, i_inaldx   ) { I.regs.b[AL] = read_port(I.regs.w[DW]); CLK(6);} OP_EPILOGUE;
          OP( 0xed, i_inaxdx   ) { uint32 port = I.regs.w[DW];	I.regs.b[AL] = read_port(port);	I.regs.b[AH] = read_port(port+1); CLK(6); } OP_EPILOGUE;
@@ -1472,6 +1570,7 @@ void v30mz_set_reg(int regnum, unsigned val)
 void v30mz_execute(int cycles)
 {
    v30mz_ICount += cycles;
+   loop_key = ~0U;
 
    if(InHLT)
    {
