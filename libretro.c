@@ -868,6 +868,11 @@ static void check_variables(int startup)
    unsigned prev_frameskip_type;
    bool update_60hz_mode = false;
 
+   var.key = "wswan_skip_wait_loops";
+   var.value = NULL;
+   v30mz_skip_wait_loops = !(environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) &&
+         var.value && !strcmp(var.value, "disabled"));
+
    /* Owner profile options are consumed once, at content load,
     * when WSwan_EEPROMInit() writes the internal EEPROM. */
    if (startup)

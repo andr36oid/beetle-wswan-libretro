@@ -416,6 +416,7 @@ static uint16 E16;
  * counts as a write. The candidate is dropped at the start of every
  * v30mz_execute() call because the cycle budget changes there. */
 #define LOOP_SKIP_MAX_BACK 32
+bool v30mz_skip_wait_loops = true;
 static uint32 loop_key = ~0U;      /* (PS << 16) | offset after the jump instruction, ~0 = none */
 static bool loop_have_snap;
 static uint32 loop_snap_effects;
@@ -446,6 +447,9 @@ static INLINE void loop_take_snap(void)
  * key identifies the jump instruction (its end offset and code segment). */
 static void loop_backward_jump(uint32 key)
 {
+   if(!v30mz_skip_wait_loops)
+      return;
+
    if(key == loop_key && loop_effects == loop_snap_effects)
    {
       if(loop_have_snap && loop_state_same())

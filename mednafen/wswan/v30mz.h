@@ -27,6 +27,7 @@ extern "C" {
 
 /* Public variables */
 extern int32 v30mz_ICount;
+extern bool v30mz_skip_wait_loops;
 
 /* Public functions */
 void v30mz_execute(int cycles);
