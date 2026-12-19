@@ -878,7 +878,13 @@ static INLINE void i_real_scasw(void)
    CLK(4); 
 }
 
-static void DoOP(uint8 opcode)
+/* The instruction switch is inlined into the v30mz_execute() loop, so the
+ * registers it needs are saved once per call instead of once per
+ * instruction. Prefixed instructions still go through the out-of-line copy
+ * (DoOP), exactly as before. */
+static void DoOP(uint8 opcode);
+
+static INLINE __attribute__((always_inline)) void DoOP_Inline(uint8 opcode)
 {
 #define OP(num, func_name) case num: 
 #define OP_EPILOGUE break
@@ -1507,6 +1513,11 @@ static void DoOP(uint8 opcode)
 
 } /* End func */
 
+static NO_INLINE void DoOP(uint8 opcode)
+{
+   DoOP_Inline(opcode);
+}
+
 
 /*****************************************************************************/
 
@@ -1591,7 +1602,7 @@ void v30mz_execute(int cycles)
 
       WSwan_InterruptCheck();
 
-      DoOP(FETCHOP);
+      DoOP_Inline(FETCHOP);
    }
 
 }
